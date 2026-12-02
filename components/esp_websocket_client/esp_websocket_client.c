@@ -448,8 +448,12 @@ esp_err_t esp_websocket_client_destroy(esp_websocket_client_handle_t client)
     if (client == NULL) {
         return ESP_ERR_INVALID_ARG;
     }
-    if (client->run) {
-        esp_websocket_client_stop(client);
+    /* run may be false while CLOSED callbacks and transport cleanup still run. */
+    if (client->task_handle != NULL) {
+        esp_err_t err = esp_websocket_client_stop(client);
+        if (err != ESP_OK) {
+            return err;
+        }
     }
     if (client->event_handle) {
         esp_event_loop_delete(client->event_handle);
@@ -581,7 +585,6 @@ static void esp_websocket_client_task(void *pv)
 {
     const int lock_timeout = portMAX_DELAY;
     esp_websocket_client_handle_t client = (esp_websocket_client_handle_t) pv;
-    client->run = true;
 
     //get transport by scheme
     client->transport = esp_transport_list_get_transport(client->transport_list, client->config->scheme);
@@ -596,7 +599,6 @@ static void esp_websocket_client_task(void *pv)
     }
 
     client->state = WEBSOCKET_STATE_INIT;
-    xEventGroupClearBits(client->status_bits, STOPPED_BIT | CLOSE_FRAME_SENT_BIT);
     int read_select = 0;
     while (client->run) {
         if (xSemaphoreTakeRecursive(client->lock, lock_timeout) != pdPASS) {
@@ -712,9 +714,14 @@ static void esp_websocket_client_task(void *pv)
         }
     }
 
+    xSemaphoreTakeRecursive(client->lock, portMAX_DELAY);
     esp_transport_close(client->transport);
-    xEventGroupSetBits(client->status_bits, STOPPED_BIT);
+    client->run = false;
     client->state = WEBSOCKET_STATE_UNKNOW;
+    /* Keep the lock until setting STOPPED_BIT has completely returned. */
+    xEventGroupSetBits(client->status_bits, STOPPED_BIT);
+    xSemaphoreGiveRecursive(client->lock);
+    /* The owner may now destroy client. Do not access it again. */
     vTaskDelete(NULL);
 }
 
@@ -723,15 +730,19 @@ esp_err_t esp_websocket_client_start(esp_websocket_client_handle_t client)
     if (client == NULL) {
         return ESP_ERR_INVALID_ARG;
     }
-    if (client->state >= WEBSOCKET_STATE_INIT) {
+    if (client->run || client->state >= WEBSOCKET_STATE_INIT) {
         ESP_LOGE(TAG, "The client has started");
         return ESP_FAIL;
     }
+    xEventGroupClearBits(client->status_bits, STOPPED_BIT | CLOSE_FRAME_SENT_BIT);
+    client->run = true;
     if (xTaskCreate(esp_websocket_client_task, "websocket_task", client->config->task_stack, client, client->config->task_prio, &client->task_handle) != pdTRUE) {
+        client->run = false;
+        client->task_handle = NULL;
+        xEventGroupSetBits(client->status_bits, STOPPED_BIT);
         ESP_LOGE(TAG, "Error create websocket task");
         return ESP_FAIL;
     }
-    xEventGroupClearBits(client->status_bits, STOPPED_BIT | CLOSE_FRAME_SENT_BIT);
     return ESP_OK;
 }
 
@@ -740,7 +751,7 @@ esp_err_t esp_websocket_client_stop(esp_websocket_client_handle_t client)
     if (client == NULL) {
         return ESP_ERR_INVALID_ARG;
     }
-    if (!client->run) {
+    if (client->task_handle == NULL) {
         ESP_LOGW(TAG, "Client was not started");
         return ESP_FAIL;
     }
@@ -755,7 +766,11 @@ esp_err_t esp_websocket_client_stop(esp_websocket_client_handle_t client)
 
     client->run = false;
     xEventGroupWaitBits(client->status_bits, STOPPED_BIT, false, true, portMAX_DELAY);
+    /* The worker may still be returning from xEventGroupSetBits(). */
+    xSemaphoreTakeRecursive(client->lock, portMAX_DELAY);
+    client->task_handle = NULL;
     client->state = WEBSOCKET_STATE_UNKNOW;
+    xSemaphoreGiveRecursive(client->lock);
     return ESP_OK;
 }
 
